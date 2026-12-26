@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+bot/node_modules/
+
+# Secrets & local runtime state
+.env
+bot/.env
+*.env.local
+bot/profiles/
+
+# Logs & OS files
+*.log
+.DS_Store
