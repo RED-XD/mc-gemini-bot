@@ -205,9 +205,45 @@ function startBot() {
 
   bot.once('spawn', () => {
     const movements = new Movements(bot);
-    movements.canDig = true;
-    movements.allow1by1towers = true;
+    movements.canDig = false; // Walk & jump over terrain instead of getting stuck digging
+    movements.allow1by1towers = false;
+    movements.allowParkour = true;
+    movements.allowSprinting = true;
+    movements.canOpenDoors = true;
+    movements.maxDropDown = 4;
     bot.pathfinder.setMovements(movements);
+
+    // Auto-jump when pathfinding hits a 1-block ledge, water, or stalls against a block
+    let lastPos = bot.entity.position.clone();
+    let stuckTicks = 0;
+    let jumpCooldown = 0;
+
+    bot.on('physicsTick', () => {
+      if (jumpCooldown > 0) jumpCooldown--;
+      if (!bot.pathfinder.isMoving()) {
+        stuckTicks = 0;
+        lastPos = bot.entity.position.clone();
+        return;
+      }
+
+      const moved = bot.entity.position.distanceTo(lastPos);
+      if (moved < 0.05) {
+        stuckTicks++;
+      } else {
+        stuckTicks = 0;
+        lastPos = bot.entity.position.clone();
+      }
+
+      const inWater = bot.entity.isInWater;
+      const hitWall = bot.entity.isCollidedHorizontally;
+      if (jumpCooldown === 0 && (hitWall || inWater || stuckTicks >= 10)) {
+        bot.setControlState('jump', true);
+        jumpCooldown = 8;
+        setTimeout(() => bot?.setControlState('jump', false), 250);
+        stuckTicks = 0;
+      }
+    });
+
     console.log(`Spawned as ${bot.username} on ${bot.version}!`);
     setTimeout(() => say('GeminiBuddy is here! Ask me to follow, come, or mine blocks.'), 1500);
   });
