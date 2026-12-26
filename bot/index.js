@@ -99,6 +99,8 @@ async function mineBlocks(blockQuery, count = 4) {
   }
 }
 
+const FALLBACK_MODELS = [...new Set([GEMINI_MODEL, 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])];
+
 async function askGemini(sender, message) {
   chatHistory.push(`${sender}: ${message}`);
   if (chatHistory.length > 12) chatHistory.shift();
@@ -135,33 +137,41 @@ Pick a short reply and optional action:
 - "run_command": run a safe OP command without leading '/' (only if asked)
 `.trim();
 
-  const res = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are GeminiBuddy, a helpful, witty AI Minecraft player. Keep replies under 180 characters. For block names use Minecraft IDs like oak_log, cobblestone, coal_ore, iron_ore, dirt, sand.',
-      responseMimeType: 'application/json',
-      responseJsonSchema: {
-        type: Type.OBJECT,
-        properties: {
-          reply: { type: Type.STRING },
-          action: {
-            type: Type.STRING,
-            enum: ['none', 'come', 'follow', 'stop', 'mine', 'drop', 'run_command'],
+  let lastErr;
+  for (const model of FALLBACK_MODELS) {
+    try {
+      const res = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are GeminiBuddy, a helpful, witty AI Minecraft player. Keep replies under 180 characters. For block names use Minecraft IDs like oak_log, cobblestone, coal_ore, iron_ore, dirt, sand.',
+          responseMimeType: 'application/json',
+          responseJsonSchema: {
+            type: Type.OBJECT,
+            properties: {
+              reply: { type: Type.STRING },
+              action: {
+                type: Type.STRING,
+                enum: ['none', 'come', 'follow', 'stop', 'mine', 'drop', 'run_command'],
+              },
+              targetPlayer: { type: Type.STRING },
+              blockName: { type: Type.STRING },
+              count: { type: Type.INTEGER },
+              itemName: { type: Type.STRING },
+              command: { type: Type.STRING },
+            },
+            required: ['reply', 'action'],
           },
-          targetPlayer: { type: Type.STRING },
-          blockName: { type: Type.STRING },
-          count: { type: Type.INTEGER },
-          itemName: { type: Type.STRING },
-          command: { type: Type.STRING },
         },
-        required: ['reply', 'action'],
-      },
-    },
-  });
-
-  return JSON.parse(res.text);
+      });
+      return JSON.parse(res.text);
+    } catch (err) {
+      lastErr = err;
+      console.warn(`Model ${model} failed (${err.message}), trying next...`);
+    }
+  }
+  throw lastErr;
 }
 
 function startBot() {
@@ -188,7 +198,8 @@ function startBot() {
   });
 
   bot.on('chat', async (username, message) => {
-    if (!username || username === bot.username) return;
+    if (!username || username === bot.username || username === 'Server') return;
+    if (message?.endsWith(']')) return; // Ignore server OP/gamemode notices
     console.log(`[Chat] ${username}: ${message}`);
     if (chatBusy) return;
     chatBusy = true;
