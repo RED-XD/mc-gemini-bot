@@ -29,7 +29,7 @@ try {
       `MC_USERNAME=${username}`,
       `MC_VERSION=${version}`,
       `GEMINI_API_KEY=${apiKey}`,
-      'GEMINI_MODEL=gemini-2.5-flash',
+      'GEMINI_MODEL=gemini-3.5-flash-lite',
     ].join('\n') + '\n';
 
   fs.writeFileSync(envPath, envContent, 'utf8');

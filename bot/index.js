@@ -18,7 +18,7 @@ const {
   MC_USERNAME = 'GeminiBuddy',
   MC_VERSION = '',
   GEMINI_API_KEY,
-  GEMINI_MODEL = 'gemini-2.5-flash',
+  GEMINI_MODEL = 'gemini-3.5-flash-lite',
 } = process.env;
 
 if (!MC_HOST || !GEMINI_API_KEY) {
@@ -102,7 +102,7 @@ async function mineBlocks(blockQuery, count = 4) {
   }
 }
 
-const FALLBACK_MODELS = [...new Set([GEMINI_MODEL, 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])];
+const FALLBACK_MODELS = [...new Set([GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash'])];
 
 function withTimeout(promise, ms, label) {
   return Promise.race([
