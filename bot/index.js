@@ -18,7 +18,7 @@ const {
   MC_USERNAME = 'GeminiBuddy',
   MC_VERSION = '',
   GEMINI_API_KEY,
-  GEMINI_MODEL = 'gemini-3.8-flash',
+  GEMINI_MODEL = 'gemini-3.5-flash-lite',
 } = process.env;
 
 if (!MC_HOST || !GEMINI_API_KEY) {
@@ -39,7 +39,10 @@ function say(text) {
   const chunks = String(text).match(/.{1,200}(\s|$)/g) || [String(text).slice(0, 200)];
   for (const chunk of chunks.slice(0, 2)) {
     const trimmed = chunk.trim();
-    if (trimmed) bot.chat(trimmed);
+    if (trimmed) {
+      console.log(`[Bot] ${trimmed}`);
+      bot.chat(trimmed);
+    }
   }
 }
 
@@ -99,7 +102,14 @@ async function mineBlocks(blockQuery, count = 4) {
   }
 }
 
-const FALLBACK_MODELS = [...new Set([GEMINI_MODEL, 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])];
+const FALLBACK_MODELS = [...new Set([GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash'])];
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)),
+  ]);
+}
 
 async function askGemini(sender, message) {
   chatHistory.push(`${sender}: ${message}`);
@@ -140,31 +150,36 @@ Pick a short reply and optional action:
   let lastErr;
   for (const model of FALLBACK_MODELS) {
     try {
-      const res = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are GeminiBuddy, a helpful, witty AI Minecraft player. Keep replies under 180 characters. For block names use Minecraft IDs like oak_log, cobblestone, coal_ore, iron_ore, dirt, sand.',
-          responseMimeType: 'application/json',
-          responseJsonSchema: {
-            type: Type.OBJECT,
-            properties: {
-              reply: { type: Type.STRING },
-              action: {
-                type: Type.STRING,
-                enum: ['none', 'come', 'follow', 'stop', 'mine', 'drop', 'run_command'],
+      console.log(`[Gemini] Asking ${model}...`);
+      const res = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are GeminiBuddy, a helpful, witty AI Minecraft player. Keep replies under 180 characters. For block names use Minecraft IDs like oak_log, cobblestone, coal_ore, iron_ore, dirt, sand.',
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
+              type: Type.OBJECT,
+              properties: {
+                reply: { type: Type.STRING },
+                action: {
+                  type: Type.STRING,
+                  enum: ['none', 'come', 'follow', 'stop', 'mine', 'drop', 'run_command'],
+                },
+                targetPlayer: { type: Type.STRING },
+                blockName: { type: Type.STRING },
+                count: { type: Type.INTEGER },
+                itemName: { type: Type.STRING },
+                command: { type: Type.STRING },
               },
-              targetPlayer: { type: Type.STRING },
-              blockName: { type: Type.STRING },
-              count: { type: Type.INTEGER },
-              itemName: { type: Type.STRING },
-              command: { type: Type.STRING },
+              required: ['reply', 'action'],
             },
-            required: ['reply', 'action'],
           },
-        },
-      });
+        }),
+        8000,
+        model
+      );
       return JSON.parse(res.text);
     } catch (err) {
       lastErr = err;
