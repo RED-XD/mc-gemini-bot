@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import mineflayer from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import collectBlockPkg from 'mineflayer-collectblock';
+import toolPkg from 'mineflayer-tool';
 import { GoogleGenAI, Type } from '@google/genai';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -11,6 +12,7 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 
 const { pathfinder, Movements, goals } = pathfinderPkg;
 const collectBlock = collectBlockPkg.plugin;
+const toolPlugin = toolPkg.plugin;
 
 const {
   MC_HOST,
@@ -32,6 +34,8 @@ const SAFE_CMD_PREFIXES = ['tp ', 'give ', 'time ', 'weather ', 'gamemode ', 'ef
 let bot = null;
 let chatBusy = false;
 let currentMode = 'idle';
+let followTargetName = null;
+let followTimer = null;
 const chatHistory = [];
 
 function say(text) {
@@ -54,6 +58,92 @@ function findPlayer(name) {
     if (uname.replace(/^\./, '').toLowerCase() === clean) return player;
   }
   return null;
+}
+
+function stopFollowing() {
+  followTargetName = null;
+  if (followTimer) {
+    clearInterval(followTimer);
+    followTimer = null;
+  }
+}
+
+function startFollowing(targetName) {
+  stopFollowing();
+  followTargetName = targetName;
+  currentMode = `following ${targetName}`;
+
+  const tickFollow = () => {
+    if (!bot || !followTargetName) return;
+    const player = findPlayer(followTargetName);
+    if (!player?.entity) return;
+
+    const pPos = player.entity.position;
+    const dist = bot.entity.position.distanceTo(pPos);
+
+    if (dist > 32) {
+      bot.pathfinder.setGoal(null);
+      bot.chat(`/tp @s ${player.username}`);
+      return;
+    }
+
+    if (dist > 2.5) {
+      bot.pathfinder.setGoal(new goals.GoalNear(pPos.x, pPos.y, pPos.z, 2));
+    } else {
+      bot.pathfinder.setGoal(null);
+    }
+  };
+
+  tickFollow();
+  followTimer = setInterval(tickFollow, 1000);
+}
+
+const TOOL_TIERS = ['wooden', 'golden', 'stone', 'iron', 'diamond', 'netherite'];
+
+function getPreferredToolSuffix(blockName = '') {
+  const n = blockName.toLowerCase();
+  if (/(stone|ore|cobble|granite|diorite|andesite|deepslate|brick|obsidian|basalt|netherrack|terracotta|concrete|coal|iron|gold|diamond|copper|emerald|lapis|redstone)/.test(n)) {
+    return '_pickaxe';
+  }
+  if (/(log|wood|plank|stem|hyphae|chest|barrel|fence)/.test(n)) {
+    return '_axe';
+  }
+  if (/(dirt|grass|sand|gravel|clay|snow|mud|mycelium|podzol)/.test(n)) {
+    return '_shovel';
+  }
+  return null;
+}
+
+async function equipBestToolFor(block) {
+  if (!bot || !block) return;
+  try {
+    if (bot.tool) {
+      await bot.tool.equipForBlock(block, { requireHarvest: false });
+    }
+  } catch {
+    // Fallback to manual inventory check below
+  }
+
+  const suffix = getPreferredToolSuffix(block.name);
+  if (!suffix) return;
+
+  const matching = bot.inventory
+    .items()
+    .filter((i) => i.name.endsWith(suffix))
+    .sort((a, b) => {
+      const ta = TOOL_TIERS.findIndex((t) => a.name.startsWith(t));
+      const tb = TOOL_TIERS.findIndex((t) => b.name.startsWith(t));
+      return tb - ta;
+    });
+
+  if (matching.length > 0 && bot.heldItem?.type !== matching[0].type) {
+    try {
+      await bot.equip(matching[0], 'hand');
+      console.log(`[Tool] Equipped ${matching[0].name} for ${block.name}`);
+    } catch (err) {
+      console.warn(`[Tool] Failed to equip ${matching[0].name}: ${err.message}`);
+    }
+  }
 }
 
 function resolveBlockIds(query) {
@@ -90,15 +180,25 @@ async function mineBlocks(blockQuery, count = 4) {
     return;
   }
 
-  const blocks = positions.map((p) => bot.blockAt(p)).filter(Boolean);
   currentMode = `mining ${blockQuery}`;
+  let collected = 0;
   try {
-    await bot.collectBlock.collect(blocks);
-    say(`Done! Collected ${blocks.length} ${blockQuery}.`);
-  } catch (err) {
-    say(`Stopped mining ${blockQuery}: ${err.message}`);
+    for (const pos of positions) {
+      if (currentMode !== `mining ${blockQuery}`) break;
+      const block = bot.blockAt(pos);
+      if (!block || !ids.includes(block.type)) continue;
+
+      await equipBestToolFor(block);
+      try {
+        await bot.collectBlock.collect(block);
+        collected++;
+      } catch (err) {
+        console.warn(`[Mine] Skipped block at ${pos}: ${err.message}`);
+      }
+    }
+    say(collected > 0 ? `Done! Collected ${collected} ${blockQuery}.` : `Couldn't reach any ${blockQuery}.`);
   } finally {
-    currentMode = 'idle';
+    if (currentMode === `mining ${blockQuery}`) currentMode = 'idle';
   }
 }
 
@@ -190,6 +290,8 @@ Pick a short reply and optional action:
 }
 
 function startBot() {
+  stopFollowing();
+
   const options = {
     host: MC_HOST,
     username: MC_USERNAME,
@@ -201,46 +303,69 @@ function startBot() {
   console.log(`Connecting to ${MC_HOST}${options.port ? ':' + options.port : ' (SRV auto)'}...`);
   bot = mineflayer.createBot(options);
   bot.loadPlugin(pathfinder);
+  bot.loadPlugin(toolPlugin);
   bot.loadPlugin(collectBlock);
 
   bot.once('spawn', () => {
     const movements = new Movements(bot);
-    movements.canDig = false; // Walk & jump over terrain instead of getting stuck digging
+    movements.canDig = false;
     movements.allow1by1towers = false;
     movements.allowParkour = true;
     movements.allowSprinting = true;
     movements.canOpenDoors = true;
     movements.maxDropDown = 4;
+    movements.scafoldingBlocks = [];
     bot.pathfinder.setMovements(movements);
 
-    // Auto-jump when pathfinding hits a 1-block ledge, water, or stalls against a block
+    // Workaround for Mineflayer 1.21+/26.1 bounding-box edge case so 1-block step-ups work
+    setTimeout(() => bot?.chat('/attribute @s minecraft:scale base set 0.9'), 800);
+
+    // Stuck-recovery helper while pathfinding
     let lastPos = bot.entity.position.clone();
     let stuckTicks = 0;
-    let jumpCooldown = 0;
+    let stuckStrikes = 0;
+    let strafeRight = true;
 
     bot.on('physicsTick', () => {
-      if (jumpCooldown > 0) jumpCooldown--;
       if (!bot.pathfinder.isMoving()) {
         stuckTicks = 0;
+        stuckStrikes = 0;
         lastPos = bot.entity.position.clone();
         return;
       }
 
-      const moved = bot.entity.position.distanceTo(lastPos);
-      if (moved < 0.05) {
+      if (bot.entity.position.distanceTo(lastPos) < 0.05) {
         stuckTicks++;
       } else {
         stuckTicks = 0;
+        stuckStrikes = 0;
         lastPos = bot.entity.position.clone();
+        return;
       }
 
-      const inWater = bot.entity.isInWater;
-      const hitWall = bot.entity.isCollidedHorizontally;
-      if (jumpCooldown === 0 && (hitWall || inWater || stuckTicks >= 10)) {
+      if (bot.entity.isInWater) {
         bot.setControlState('jump', true);
-        jumpCooldown = 8;
-        setTimeout(() => bot?.setControlState('jump', false), 250);
+        setTimeout(() => bot?.setControlState('jump', false), 200);
+        return;
+      }
+
+      if (stuckTicks >= 18) {
         stuckTicks = 0;
+        stuckStrikes++;
+        const strafe = strafeRight ? 'right' : 'left';
+        strafeRight = !strafeRight;
+
+        bot.setControlState('jump', true);
+        bot.setControlState(strafe, true);
+        setTimeout(() => {
+          bot?.setControlState('jump', false);
+          bot?.setControlState(strafe, false);
+        }, 300);
+
+        if (stuckStrikes >= 3) {
+          stuckStrikes = 0;
+          bot.pathfinder.setGoal(null);
+        }
       }
     });
 
@@ -250,7 +375,7 @@ function startBot() {
 
   bot.on('chat', async (username, message) => {
     if (!username || username === bot.username || username === 'Server') return;
-    if (message?.endsWith(']')) return; // Ignore server OP/gamemode notices
+    if (message?.endsWith(']')) return;
     console.log(`[Chat] ${username}: ${message}`);
     if (chatBusy) return;
     chatBusy = true;
@@ -267,6 +392,7 @@ function startBot() {
 
       switch (decision.action) {
         case 'come': {
+          stopFollowing();
           if (!player?.entity) {
             say("I can't see you nearby—are you too far away?");
             break;
@@ -281,21 +407,23 @@ function startBot() {
             say("I can't see you nearby to follow!");
             break;
           }
-          currentMode = `following ${targetName}`;
-          bot.pathfinder.setGoal(new goals.GoalFollow(player.entity, 2), true);
+          startFollowing(targetName);
           break;
         }
         case 'stop': {
+          stopFollowing();
           currentMode = 'idle';
           bot.pathfinder.setGoal(null);
           break;
         }
         case 'mine': {
+          stopFollowing();
           bot.pathfinder.setGoal(null);
           mineBlocks(decision.blockName || 'oak_log', decision.count || 4);
           break;
         }
         case 'drop': {
+          stopFollowing();
           const item = bot.inventory.items().find((i) =>
             i.name.includes((decision.itemName || '').toLowerCase())
           );
@@ -335,6 +463,7 @@ function startBot() {
   bot.on('kicked', (reason) => console.log('Kicked:', reason));
   bot.on('error', (err) => console.error('Bot error:', err.message));
   bot.on('end', () => {
+    stopFollowing();
     currentMode = 'idle';
     console.log('Disconnected. Reconnecting in 15s...');
     setTimeout(startBot, 15000);
