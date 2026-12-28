@@ -3,7 +3,6 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import mineflayer from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
-import collectBlockPkg from 'mineflayer-collectblock';
 import toolPkg from 'mineflayer-tool';
 import { GoogleGenAI, Type } from '@google/genai';
 
@@ -11,7 +10,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env') });
 
 const { pathfinder, Movements, goals } = pathfinderPkg;
-const collectBlock = collectBlockPkg.plugin;
 const toolPlugin = toolPkg.plugin;
 
 const {
@@ -30,12 +28,21 @@ if (!MC_HOST || !GEMINI_API_KEY) {
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 const SAFE_CMD_PREFIXES = ['tp ', 'give ', 'time ', 'weather ', 'gamemode ', 'effect '];
+const TOOL_TIERS = ['wooden', 'golden', 'stone', 'iron', 'diamond', 'netherite'];
+const HOSTILE_MOBS = new Set([
+  'zombie', 'skeleton', 'creeper', 'spider', 'cave_spider', 'enderman', 'witch',
+  'pillager', 'vindicator', 'drowned', 'husk', 'stray', 'blaze', 'slime', 'phantom',
+  'piglin', 'zombified_piglin', 'hoglin', 'bogged', 'breeze',
+]);
 
 let bot = null;
 let chatBusy = false;
 let currentMode = 'idle';
 let followTargetName = null;
 let followTimer = null;
+let lastFollowGoalPos = null;
+let guardTimer = null;
+let combatBusy = false;
 const chatHistory = [];
 
 function say(text) {
@@ -62,9 +69,17 @@ function findPlayer(name) {
 
 function stopFollowing() {
   followTargetName = null;
+  lastFollowGoalPos = null;
   if (followTimer) {
     clearInterval(followTimer);
     followTimer = null;
+  }
+}
+
+function stopGuarding() {
+  if (guardTimer) {
+    clearInterval(guardTimer);
+    guardTimer = null;
   }
 }
 
@@ -81,16 +96,24 @@ function startFollowing(targetName) {
     const pPos = player.entity.position;
     const dist = bot.entity.position.distanceTo(pPos);
 
-    if (dist > 32) {
+    if (dist > 36) {
+      lastFollowGoalPos = null;
       bot.pathfinder.setGoal(null);
       bot.chat(`/tp @s ${player.username}`);
       return;
     }
 
-    if (dist > 2.5) {
+    if (dist <= 2.5) {
+      if (bot.pathfinder.isMoving()) bot.pathfinder.setGoal(null);
+      lastFollowGoalPos = null;
+      return;
+    }
+
+    // Only set a new pathfinder goal when idle or when the player moved > 4 blocks
+    // so we don't cancel active jumps/paths every second.
+    if (!bot.pathfinder.isMoving() || !lastFollowGoalPos || lastFollowGoalPos.distanceTo(pPos) > 4) {
+      lastFollowGoalPos = pPos.clone();
       bot.pathfinder.setGoal(new goals.GoalNear(pPos.x, pPos.y, pPos.z, 2));
-    } else {
-      bot.pathfinder.setGoal(null);
     }
   };
 
@@ -98,7 +121,30 @@ function startFollowing(targetName) {
   followTimer = setInterval(tickFollow, 1000);
 }
 
-const TOOL_TIERS = ['wooden', 'golden', 'stone', 'iron', 'diamond', 'netherite'];
+async function equipItem(item) {
+  if (!bot || !item) return false;
+  if (bot.heldItem?.type === item.type) return true;
+
+  try {
+    if (item.slot >= 36 && item.slot <= 44) {
+      bot.setQuickBarSlot(item.slot - 36);
+    }
+    await bot.equip(item, 'hand');
+    console.log(`[Tool] Equipped ${item.name} (held: ${bot.heldItem?.name || 'none'})`);
+    return true;
+  } catch (err) {
+    console.warn(`[Tool] Failed to equip ${item.name}: ${err.message}`);
+    return false;
+  }
+}
+
+function sortByTier(items) {
+  return [...items].sort((a, b) => {
+    const ta = TOOL_TIERS.findIndex((t) => a.name.startsWith(t));
+    const tb = TOOL_TIERS.findIndex((t) => b.name.startsWith(t));
+    return tb - ta;
+  });
+}
 
 function getPreferredToolSuffix(blockName = '') {
   const n = blockName.toLowerCase();
@@ -116,34 +162,32 @@ function getPreferredToolSuffix(blockName = '') {
 
 async function equipBestToolFor(block) {
   if (!bot || !block) return;
-  try {
-    if (bot.tool) {
-      await bot.tool.equipForBlock(block, { requireHarvest: false });
-    }
-  } catch {
-    // Fallback to manual inventory check below
-  }
-
   const suffix = getPreferredToolSuffix(block.name);
-  if (!suffix) return;
-
-  const matching = bot.inventory
-    .items()
-    .filter((i) => i.name.endsWith(suffix))
-    .sort((a, b) => {
-      const ta = TOOL_TIERS.findIndex((t) => a.name.startsWith(t));
-      const tb = TOOL_TIERS.findIndex((t) => b.name.startsWith(t));
-      return tb - ta;
-    });
-
-  if (matching.length > 0 && bot.heldItem?.type !== matching[0].type) {
-    try {
-      await bot.equip(matching[0], 'hand');
-      console.log(`[Tool] Equipped ${matching[0].name} for ${block.name}`);
-    } catch (err) {
-      console.warn(`[Tool] Failed to equip ${matching[0].name}: ${err.message}`);
+  if (suffix) {
+    const matching = sortByTier(bot.inventory.items().filter((i) => i.name.endsWith(suffix)));
+    if (matching.length > 0) {
+      await equipItem(matching[0]);
+      return;
     }
   }
+  try {
+    if (bot.tool) await bot.tool.equipForBlock(block, { requireHarvest: false });
+  } catch {
+    // Ignore if no better tool
+  }
+}
+
+async function equipBestWeapon() {
+  if (!bot) return null;
+  const items = bot.inventory.items();
+  const swords = sortByTier(items.filter((i) => i.name.endsWith('_sword')));
+  const axes = sortByTier(items.filter((i) => i.name.endsWith('_axe')));
+  const best = swords[0] || axes[0];
+  if (best) {
+    await equipItem(best);
+    return best;
+  }
+  return null;
 }
 
 function resolveBlockIds(query) {
@@ -174,7 +218,7 @@ async function mineBlocks(blockQuery, count = 4) {
   }
 
   const maxCount = Math.min(Math.max(Number(count) || 4, 1), 16);
-  const positions = bot.findBlocks({ matching: ids, maxDistance: 48, count: maxCount });
+  const positions = bot.findBlocks({ matching: ids, maxDistance: 40, count: maxCount });
   if (!positions.length) {
     say(`I couldn't find any ${blockQuery} nearby.`);
     return;
@@ -182,23 +226,74 @@ async function mineBlocks(blockQuery, count = 4) {
 
   currentMode = `mining ${blockQuery}`;
   let collected = 0;
+
   try {
     for (const pos of positions) {
       if (currentMode !== `mining ${blockQuery}`) break;
       const block = bot.blockAt(pos);
       if (!block || !ids.includes(block.type)) continue;
 
-      await equipBestToolFor(block);
       try {
-        await bot.collectBlock.collect(block);
+        // Walk within reach of the block, equip the right tool, and dig directly
+        await bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 3));
+        const freshBlock = bot.blockAt(pos);
+        if (!freshBlock || !ids.includes(freshBlock.type)) continue;
+
+        await equipBestToolFor(freshBlock);
+        await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
+        await bot.dig(freshBlock);
         collected++;
+
+        // Step over to pick up dropped item
+        await bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 1)).catch(() => {});
       } catch (err) {
         console.warn(`[Mine] Skipped block at ${pos}: ${err.message}`);
       }
     }
-    say(collected > 0 ? `Done! Collected ${collected} ${blockQuery}.` : `Couldn't reach any ${blockQuery}.`);
+    say(collected > 0 ? `Done! Mined ${collected} ${blockQuery}.` : `Couldn't reach any ${blockQuery}.`);
   } finally {
     if (currentMode === `mining ${blockQuery}`) currentMode = 'idle';
+  }
+}
+
+async function attackEntity(targetQuery = '') {
+  if (!bot || combatBusy) return;
+  const q = targetQuery.toLowerCase().trim();
+
+  const mob = bot.nearestEntity((e) => {
+    if (!e || e === bot.entity || e.type === 'object') return false;
+    if (e.type === 'player') return false;
+    const name = (e.name || e.displayName || '').toLowerCase();
+    if (q) return name.includes(q);
+    return HOSTILE_MOBS.has(name);
+  });
+
+  if (!mob) {
+    if (q) say(`I don't see any "${targetQuery}" nearby.`);
+    return;
+  }
+
+  combatBusy = true;
+  const prevMode = currentMode;
+  currentMode = `fighting ${mob.name || 'mob'}`;
+  try {
+    await equipBestWeapon();
+    for (let i = 0; i < 12; i++) {
+      if (!mob.isValid || !bot.entities[mob.id]) break;
+      const dist = bot.entity.position.distanceTo(mob.position);
+      if (dist > 24) break;
+      if (dist > 2.8) {
+        bot.pathfinder.setGoal(new goals.GoalNear(mob.position.x, mob.position.y, mob.position.z, 2));
+      } else {
+        bot.pathfinder.setGoal(null);
+        await bot.lookAt(mob.position.offset(0, (mob.height || 1.6) * 0.7, 0), true);
+        bot.attack(mob);
+      }
+      await new Promise((r) => setTimeout(r, 600));
+    }
+  } finally {
+    combatBusy = false;
+    if (currentMode.startsWith('fighting ')) currentMode = prevMode.startsWith('fighting') ? 'idle' : prevMode;
   }
 }
 
@@ -218,7 +313,7 @@ async function askGemini(sender, message) {
   const inv =
     bot.inventory
       .items()
-      .slice(0, 10)
+      .slice(0, 12)
       .map((i) => `${i.name}x${i.count}`)
       .join(', ') || 'empty';
 
@@ -228,6 +323,7 @@ async function askGemini(sender, message) {
   const prompt = `
 Bot status:
 - Health: ${Math.round(bot.health ?? 20)}/20, Food: ${Math.round(bot.food ?? 20)}/20
+- Held item: ${bot.heldItem?.name || 'empty'}
 - Position: ${posStr}
 - Current task: ${currentMode}
 - Inventory: ${inv}
@@ -241,8 +337,11 @@ Pick a short reply and optional action:
 - "none": just talk
 - "come": walk to the player once
 - "follow": follow the player continuously
-- "stop": stop walking or mining
-- "mine": mine nearby blocks (set blockName like "oak_log", "coal_ore", "cobblestone", "iron_ore", "dirt", and count 1-16)
+- "stop": stop walking, mining, or guarding
+- "mine": mine nearby blocks (set blockName like "oak_log", "coal_ore", "stone", "iron_ore", "dirt", and count 1-16)
+- "attack": attack a nearby mob (set mobName like "zombie", "skeleton", or "" for nearest hostile mob)
+- "guard": protect player by attacking nearby hostile mobs automatically
+- "equip": equip an item from inventory (set itemName like "pickaxe", "sword", "axe")
 - "drop": walk to player and toss an item from inventory (set itemName)
 - "run_command": run a safe OP command without leading '/' (only if asked)
 `.trim();
@@ -257,7 +356,7 @@ Pick a short reply and optional action:
           contents: prompt,
           config: {
             systemInstruction:
-              'You are GeminiBuddy, a helpful, witty AI Minecraft player. Keep replies under 180 characters. For block names use Minecraft IDs like oak_log, cobblestone, coal_ore, iron_ore, dirt, sand.',
+              'You are GeminiBuddy, a helpful, witty AI Minecraft player. Keep replies under 180 characters. For block names use Minecraft IDs like oak_log, stone, coal_ore, iron_ore, dirt, sand.',
             responseMimeType: 'application/json',
             responseJsonSchema: {
               type: Type.OBJECT,
@@ -265,11 +364,12 @@ Pick a short reply and optional action:
                 reply: { type: Type.STRING },
                 action: {
                   type: Type.STRING,
-                  enum: ['none', 'come', 'follow', 'stop', 'mine', 'drop', 'run_command'],
+                  enum: ['none', 'come', 'follow', 'stop', 'mine', 'attack', 'guard', 'equip', 'drop', 'run_command'],
                 },
                 targetPlayer: { type: Type.STRING },
                 blockName: { type: Type.STRING },
                 count: { type: Type.INTEGER },
+                mobName: { type: Type.STRING },
                 itemName: { type: Type.STRING },
                 command: { type: Type.STRING },
               },
@@ -291,6 +391,7 @@ Pick a short reply and optional action:
 
 function startBot() {
   stopFollowing();
+  stopGuarding();
 
   const options = {
     host: MC_HOST,
@@ -304,7 +405,6 @@ function startBot() {
   bot = mineflayer.createBot(options);
   bot.loadPlugin(pathfinder);
   bot.loadPlugin(toolPlugin);
-  bot.loadPlugin(collectBlock);
 
   bot.once('spawn', () => {
     const movements = new Movements(bot);
@@ -320,18 +420,29 @@ function startBot() {
     // Workaround for Mineflayer 1.21+/26.1 bounding-box edge case so 1-block step-ups work
     setTimeout(() => bot?.chat('/attribute @s minecraft:scale base set 0.9'), 800);
 
-    // Stuck-recovery helper while pathfinding
     let lastPos = bot.entity.position.clone();
     let stuckTicks = 0;
     let stuckStrikes = 0;
     let strafeRight = true;
+    let jumpPulseUntil = 0;
 
     bot.on('physicsTick', () => {
+      if (jumpPulseUntil && Date.now() > jumpPulseUntil) {
+        jumpPulseUntil = 0;
+        bot.setControlState('jump', false);
+      }
+
       if (!bot.pathfinder.isMoving()) {
         stuckTicks = 0;
         stuckStrikes = 0;
         lastPos = bot.entity.position.clone();
         return;
+      }
+
+      // Immediate jump when touching a 1-block ledge or swimming in water
+      if ((bot.entity.isCollidedHorizontally && bot.entity.onGround) || bot.entity.isInWater) {
+        bot.setControlState('jump', true);
+        jumpPulseUntil = Date.now() + 180;
       }
 
       if (bot.entity.position.distanceTo(lastPos) < 0.05) {
@@ -343,13 +454,7 @@ function startBot() {
         return;
       }
 
-      if (bot.entity.isInWater) {
-        bot.setControlState('jump', true);
-        setTimeout(() => bot?.setControlState('jump', false), 200);
-        return;
-      }
-
-      if (stuckTicks >= 18) {
+      if (stuckTicks >= 16) {
         stuckTicks = 0;
         stuckStrikes++;
         const strafe = strafeRight ? 'right' : 'left';
@@ -357,20 +462,19 @@ function startBot() {
 
         bot.setControlState('jump', true);
         bot.setControlState(strafe, true);
-        setTimeout(() => {
-          bot?.setControlState('jump', false);
-          bot?.setControlState(strafe, false);
-        }, 300);
+        jumpPulseUntil = Date.now() + 250;
+        setTimeout(() => bot?.setControlState(strafe, false), 250);
 
         if (stuckStrikes >= 3) {
           stuckStrikes = 0;
+          lastFollowGoalPos = null;
           bot.pathfinder.setGoal(null);
         }
       }
     });
 
     console.log(`Spawned as ${bot.username} on ${bot.version}!`);
-    setTimeout(() => say('GeminiBuddy is here! Ask me to follow, come, or mine blocks.'), 1500);
+    setTimeout(() => say('GeminiBuddy is ready! Ask me to follow, mine, fight, or equip tools.'), 1500);
   });
 
   bot.on('chat', async (username, message) => {
@@ -412,6 +516,7 @@ function startBot() {
         }
         case 'stop': {
           stopFollowing();
+          stopGuarding();
           currentMode = 'idle';
           bot.pathfinder.setGoal(null);
           break;
@@ -420,6 +525,28 @@ function startBot() {
           stopFollowing();
           bot.pathfinder.setGoal(null);
           mineBlocks(decision.blockName || 'oak_log', decision.count || 4);
+          break;
+        }
+        case 'attack': {
+          attackEntity(decision.mobName || '');
+          break;
+        }
+        case 'guard': {
+          stopGuarding();
+          startFollowing(targetName);
+          guardTimer = setInterval(() => {
+            if (!combatBusy) attackEntity('');
+          }, 2000);
+          break;
+        }
+        case 'equip': {
+          const q = (decision.itemName || '').toLowerCase();
+          const item = sortByTier(bot.inventory.items().filter((i) => i.name.includes(q)))[0];
+          if (!item) {
+            say(`I don't have a "${decision.itemName}" in my inventory.`);
+          } else {
+            await equipItem(item);
+          }
           break;
         }
         case 'drop': {
@@ -464,6 +591,7 @@ function startBot() {
   bot.on('error', (err) => console.error('Bot error:', err.message));
   bot.on('end', () => {
     stopFollowing();
+    stopGuarding();
     currentMode = 'idle';
     console.log('Disconnected. Reconnecting in 15s...');
     setTimeout(startBot, 15000);
