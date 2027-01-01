@@ -5,8 +5,12 @@ bot/node_modules/
 # Secrets & local runtime state
 .env
 bot/.env
+bot-rs/.env
 *.env.local
 bot/profiles/
+
+# Rust build artifacts
+bot-rs/target/
 
 # Logs & OS files
 *.log
