@@ -1,5 +1,8 @@
 {
   "name": "mc-gemini-bot",
   "image": "mcr.microsoft.com/devcontainers/javascript-node:1-22-bookworm",
-  "postCreateCommand": "cd bot && npm install"
+  "features": {
+    "ghcr.io/devcontainers/features/rust:1": {}
+  },
+  "postCreateCommand": "cd bot-rs && cargo build --release"
 }
