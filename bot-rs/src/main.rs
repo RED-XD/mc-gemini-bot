@@ -116,7 +116,11 @@ fn load_config() -> Result<Config, String> {
     })
 }
 
-async fn resolve_server_addr(http: &reqwest::Client, host: &str, port: Option<u16>) -> Result<SocketAddr, String> {
+async fn resolve_server_addr(
+    http: &reqwest::Client,
+    host: &str,
+    port: Option<u16>,
+) -> Result<(String, u16, SocketAddr), String> {
     let mut target_host = host.to_string();
     let mut target_port = port.unwrap_or(25565);
 
@@ -139,14 +143,17 @@ async fn resolve_server_addr(http: &reqwest::Client, host: &str, port: Option<u1
         }
     }
 
-    let mut addrs = tokio::net::lookup_host((target_host.as_str(), target_port))
-        .await
-        .map_err(|e| format!("DNS lookup failed for {target_host}:{target_port}: {e}"))?;
+    let addr = {
+        let mut addrs = tokio::net::lookup_host((target_host.as_str(), target_port))
+            .await
+            .map_err(|e| format!("DNS lookup failed for {target_host}:{target_port}: {e}"))?;
 
-    addrs
-        .find(|a| a.is_ipv4())
-        .or_else(|| None)
-        .ok_or_else(|| format!("No IPv4 address found for {target_host}:{target_port}"))
+        addrs
+            .find(|a| a.is_ipv4())
+            .ok_or_else(|| format!("No IPv4 address found for {target_host}:{target_port}"))?
+    };
+
+    Ok((target_host, target_port, addr))
 }
 
 fn parse_chat_line(raw: &str, bot_name: &str) -> Option<(String, String)> {
@@ -518,8 +525,11 @@ async fn run_attack_task(bot: &Bot, mob_query: &str) {
 }
 
 async fn run_session(cfg: &Config, http: &reqwest::Client) -> Result<(), String> {
-    let addr = resolve_server_addr(http, &cfg.host, cfg.port).await?;
-    println!("Connecting to {} ({addr}) as {} on {:?}...", cfg.host, cfg.username, cfg.version);
+    let (target_host, target_port, addr) = resolve_server_addr(http, &cfg.host, cfg.port).await?;
+    println!(
+        "Connecting to {} ({target_host}:{target_port} / {addr}) as {} on {:?}...",
+        cfg.host, cfg.username, cfg.version
+    );
 
     let cfg_clone = cfg.clone();
     let http_clone = http.clone();
@@ -756,7 +766,9 @@ async fn run_session(cfg: &Config, http: &reqwest::Client) -> Result<(), String>
     .when_done(WhenDone::Stay);
 
     let account = Account::offline(&cfg.username).map_err(|e| format!("Invalid username: {e}"))?;
-    let client = Client::new(ghast::connect::TargetAddr::Ip(addr), cfg.version, account);
+    let target = ghast::connect::TargetAddr::new(&target_host, target_port)
+        .map_err(|e| format!("Invalid server address {target_host}:{target_port}: {e}"))?;
+    let client = Client::new(target, cfg.version, account).login_timeout(Duration::from_secs(30));
     client.run(&mut ext).await.map_err(|e| format!("Client error: {e}"))?;
     if let Some(Err(e)) = ext.result() {
         return Err(format!("Bot error: {e}"));
